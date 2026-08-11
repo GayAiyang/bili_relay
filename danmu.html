@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>B站直播 · 画面+弹幕</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #000; color: #eee; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; overflow: hidden; }
+  #app { display: flex; flex-direction: column; height: 100%; }
+  #topbar { display: flex; gap: 8px; padding: 8px 10px; background: #111; align-items: center; flex-wrap: wrap; }
+  #topbar input { flex: 1; min-width: 120px; padding: 8px 10px; border: none; border-radius: 6px; background: #222; color: #fff; font-size: 15px; }
+  #topbar button { padding: 8px 14px; border: none; border-radius: 6px; background: #fb7299; color: #fff; font-size: 15px; cursor: pointer; }
+  #topbar .room { font-size: 13px; color: #9aa; }
+  #stage { position: relative; flex: 1; background: #000; overflow: hidden; }
+  #video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #danmu { position: absolute; inset: 0; pointer-events: none; }
+  #overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; cursor: pointer; z-index: 5; }
+  #overlay.hidden { display: none; }
+  #overlay .big { font-size: 18px; background: rgba(0,0,0,.55); padding: 14px 22px; border-radius: 10px; }
+  #status { position: absolute; left: 10px; bottom: 10px; font-size: 12px; color: #9ad; background: rgba(0,0,0,.4); padding: 4px 8px; border-radius: 6px; z-index: 4; max-width: 80%; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="topbar">
+    <input id="roomInput" type="text" inputmode="numeric" placeholder="输入 B站房间号，如 25623515" />
+    <button id="goBtn">观看</button>
+    <span class="room" id="roomLabel"></span>
+  </div>
+  <div id="stage">
+    <video id="video" playsinline webkit-playsinline muted></video>
+    <canvas id="danmu"></canvas>
+    <div id="overlay"><div class="big">▶ 点击播放（默认静音，点此开声音）</div></div>
+    <div id="status"></div>
+  </div>
+</div>
+<script src="/hls.min.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var video = document.getElementById("video");
+  var canvas = document.getElementById("danmu");
+  var ctx = canvas.getContext("2d");
+  var overlay = document.getElementById("overlay");
+  var statusEl = document.getElementById("status");
+  var roomInput = document.getElementById("roomInput");
+  var goBtn = document.getElementById("goBtn");
+  var roomLabel = document.getElementById("roomLabel");
+
+  function setStatus(t) { statusEl.textContent = t; }
+  function getRoom() {
+    var m = new URLSearchParams(location.search).get("room");
+    return m && /^\d+$/.test(m) ? m : "";
+  }
+
+  // 切换房间：直接刷新页面带新参数，干净利落
+  function switchRoom(room) {
+    if (!/^\d+$/.test(room)) { alert("房间号只能是数字"); return; }
+    location.search = "?room=" + encodeURIComponent(room);
+  }
+  goBtn.addEventListener("click", function () { switchRoom(roomInput.value.trim()); });
+  roomInput.addEventListener("keydown", function (e) { if (e.key === "Enter") switchRoom(roomInput.value.trim()); });
+
+  // ===== 弹幕画布 =====
+  var fontSize = 22, lineHeight = fontSize + 10, dpr = window.devicePixelRatio || 1;
+  var danmus = [], laneLast = [];
+  function resizeCanvas() {
+    var rect = canvas.getBoundingClientRect();
+    canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+    canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener("resize", resizeCanvas);
+
+  function addDanmu(text, color) {
+    var cw = canvas.width / dpr, ch = canvas.height / dpr;
+    ctx.font = "bold " + fontSize + "px sans-serif";
+    var w = ctx.measureText(text).width;
+    var nLanes = Math.max(1, Math.floor(ch / lineHeight));
+    for (var i = 0; i < nLanes; i++) {
+      var last = laneLast[i];
+      if (!last || (last.x + last.width + 24) < cw) {
+        var d = { text: text, color: color, width: w, x: cw, y: i * lineHeight + 4, speed: 110 + Math.random() * 50 };
+        danmus.push(d);
+        laneLast[i] = d;
+        break;
+      }
+    }
+  }
+  var lastT = performance.now();
+  function loop(now) {
+    var dt = Math.min(0.05, (now - lastT) / 1000); lastT = now;
+    var cw = canvas.width / dpr, ch = canvas.height / dpr;
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.font = "bold " + fontSize + "px sans-serif";
+    ctx.textBaseline = "top";
+    for (var i = danmus.length - 1; i >= 0; i--) {
+      var d = danmus[i];
+      d.x -= d.speed * dt;
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      ctx.fillText(d.text, d.x + 1, d.y + 1);
+      ctx.fillStyle = d.color;
+      ctx.fillText(d.text, d.x, d.y);
+      if (d.x + d.width < 0) danmus.splice(i, 1);
+    }
+    requestAnimationFrame(loop);
+  }
+
+  function handleDanmu(data) {
+    if (data && data.cmd === "DANMU_MSG") {
+      var info = data.info;
+      var text = info[1];
+      var colorInt = info[0] && info[0][3];
+      var color = (colorInt && colorInt !== 0xffffff)
+        ? "#" + (colorInt & 0xffffff).toString(16).padStart(6, "0")
+        : "#ffffff";
+      if (text) addDanmu(String(text), color);
+    }
+  }
+
+  // ===== 弹幕 WebSocket（浏览器直连 B站） =====
+  var ws = null, heartTimer = null;
+  function packPacket(bodyStr, op, protover) {
+    var body = new TextEncoder().encode(bodyStr);
+    var total = 16 + body.length;
+    var buf = new ArrayBuffer(total);
+    var dv = new DataView(buf);
+    dv.setUint32(0, total, false);
+    dv.setUint16(4, 16, false);
+    dv.setUint16(6, protover || 1, false);
+    dv.setUint32(8, op, false);
+    dv.setUint32(12, 1, false);
+    new Uint8Array(buf, 16).set(body);
+    return buf;
+  }
+  function parsePackets(buf) {
+    var out = [], offset = 0, dv = new DataView(buf);
+    while (offset + 16 <= buf.byteLength) {
+      var total = dv.getUint32(offset, false);
+      var hl = dv.getUint16(offset + 4, false);
+      var pv = dv.getUint16(offset + 6, false);
+      var op = dv.getUint32(offset + 8, false);
+      var body = buf.slice(offset + hl, offset + total);
+      if (op === 5 && (pv === 2 || pv === 3)) {
+        out.push({ op: 5, protover: pv, buf: body });
+      } else if (op === 5) {
+        try { out.push({ op: 5, data: JSON.parse(new TextDecoder().decode(body)) }); } catch (e) {}
+      } else {
+        out.push({ op: op });
+      }
+      offset += total;
+    }
+    return out;
+  }
+  async function inflateBuf(buf, pv) {
+    var fmt = pv === 3 ? "brotli" : "deflate";
+    var ds = new DecompressionStream(fmt);
+    var stream = new Blob([buf]).stream().pipeThrough(ds);
+    return await new Response(stream).arrayBuffer();
+  }
+  async function onMessage(buf) {
+    var pkts = parsePackets(buf);
+    for (var k = 0; k < pkts.length; k++) {
+      var p = pkts[k];
+      if (p.op === 5 && p.data) { handleDanmu(p.data); }
+      else if (p.op === 5 && p.buf) {
+        try {
+          var inf = await inflateBuf(p.buf, p.protover);
+          var sub = parsePackets(inf);
+          for (var j = 0; j < sub.length; j++) if (sub[j].op === 5 && sub[j].data) handleDanmu(sub[j].data);
+        } catch (e) {}
+      }
+    }
+  }
+
+  function connectDanmu(info) {
+    var port = (info.wss_port && info.wss_port !== 443) ? (":" + info.wss_port) : "";
+    var url = "wss://" + info.host + port + "/sub";
+    try { ws = new WebSocket(url); } catch (e) { setStatus("弹幕：无法建立连接"); return; }
+    ws.binaryType = "arraybuffer";
+    ws.onopen = function () {
+      var auth = JSON.stringify({ uid: 0, roomid: info.room_id, protover: 1, platform: "web", type: 2, key: info.token });
+      ws.send(packPacket(auth, 7, 1));
+      heartTimer = setInterval(function () {
+        if (ws && ws.readyState === 1) ws.send(packPacket("[object Object]", 2, 1));
+      }, 30000);
+      setStatus("弹幕已连接");
+    };
+    ws.onmessage = function (ev) { onMessage(ev.data); };
+    ws.onerror = function () { setStatus("弹幕连接错误（画面不受影响）"); };
+    ws.onclose = function () { setStatus("弹幕已断开"); };
+  }
+
+  function loadDanmu(room) {
+    fetch("/danmu_info?room=" + encodeURIComponent(room))
+      .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.json(); })
+      .then(function (info) { connectDanmu(info); })
+      .catch(function (e) { setStatus("弹幕不可用：" + e.message + "（画面照常）"); });
+  }
+
+  // ===== 视频（hls.js 经中继 /live/<room>.m3u8） =====
+  var hls = null;
+  function loadVideo(room) {
+    var src = "/live/" + encodeURIComponent(room) + ".m3u8";
+    if (window.Hls && Hls.isSupported()) {
+      hls = new Hls({ lowLatencyMode: true, liveSyncDurationCount: 3 });
+      hls.loadSource(src);
+      hls.attachMedia(video);
+      hls.on(Hls.Events.ERROR, function (ev, data) {
+        if (data && data.fatal) setStatus("视频错误：" + (data.details || data.type) + "（房间可能未开播）");
+      });
+    } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+      video.src = src;
+    } else {
+      setStatus("当前浏览器不支持 HLS");
+    }
+  }
+
+  // 点击播放 / 开声音
+  overlay.addEventListener("click", function () {
+    video.muted = false;
+    video.play().catch(function () {});
+    overlay.classList.add("hidden");
+  });
+
+  // ===== 启动 =====
+  var room = getRoom();
+  if (room) {
+    roomInput.value = room;
+    roomLabel.textContent = "房间 " + room;
+    resizeCanvas();
+    requestAnimationFrame(loop);
+    loadVideo(room);
+    loadDanmu(room);
+    // 先静音自动播放，用户点一下开声音
+    video.play().catch(function () { /* 等待用户点击 */ });
+  } else {
+    setStatus("输入房间号后点“观看”");
+    resizeCanvas();
+    requestAnimationFrame(loop);
+    roomInput.focus();
+  }
+})();
+</script>
+</body>
+</html>
